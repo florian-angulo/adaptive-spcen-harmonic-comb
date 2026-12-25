@@ -33,6 +33,12 @@ Independent Researcher}
 Per-Channel Energy Normalization (PCEN) is widely used as an acoustic front-end for event detection, keyword spotting, and bioacoustic monitoring, yet standard fixed-pole implementations struggle to separate sustained harmonic sources from broadband transients or isolated narrowband interference. Adaptive-pole extensions address this limitation by modulating the temporal integration pole per frequency band using single-band tonal prominence and spectral flux. However, single-band prominence evaluates each frequency bin in isolation and cannot distinguish a true harmonic series from an isolated narrowband spike. We present a lightweight, strictly causal harmonic comb estimator, \texttt{harmonic\_comb\_prob}, and its coupling into a causal adaptive sPCEN operator. By evaluating local tonal prominence across $K$ integer-multiple partials with $1/k$ weighting and requiring at least two active partials, the estimator suppresses isolated peaks and flat noise floors while reinforcing harmonic fundamentals. We establish formal guarantees on boundedness, isolated-peak rejection, monotonicity, and pole-slowing behavior. Experimental evaluations on synthetic multi-partial signals, signal-to-noise ratio sweeps, and parameter ablations demonstrate that harmonic comb coupling slows the smoothing pole more strongly on multi-partial harmonic series than on isolated peaks of identical fundamental energy, preserving harmonic sustain in $O(K)$ operations per band.
 \end{abstract}
 
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_harmonic_comb_vulgarisation.png}
+\caption{Overview of \texttt{harmonic\_comb\_prob}: (A) multi-partial coherence separates a harmonic series ($f_0, 2f_0, 3f_0, 4f_0$) from an isolated peak or click; (B) the smoothing pole $s_t$ slows down automatically to protect harmonic sweeps while rejecting isolated interference in $O(F)$ per frame.}
+\label{fig:harmonic_comb_vulgarisation}
+\end{figure*}
 \section{Introduction}
 Acoustic front-ends for machine listening must compress wide dynamic ranges while remaining invariant to stationary and slowly varying background noise. Per-Channel Energy Normalization (PCEN)~\cite{wang2017trainable,lostanlen2019pcen} achieves this via an automatic gain control (AGC) stage followed by parameterized root compression. In its standard formulation, a single first-order infinite impulse response (IIR) smoother tracks the background energy in each frequency band with a fixed smoothing coefficient $s \in (0, 1)$.
 
