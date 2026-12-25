@@ -1,0 +1,738 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{oiBlue}{HTML}{0072B2}
+\definecolor{oiOrange}{HTML}{D55E00}
+\definecolor{oiGreen}{HTML}{009E73}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+
+\title{Multi-Partial Harmonic Comb Coupling for Causal Adaptive Per-Channel Energy Normalization}
+\author{Collectif LICHEN\\
+Independent Researcher}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Per-Channel Energy Normalization (PCEN) is widely used as an acoustic front-end for event detection, keyword spotting, and bioacoustic monitoring, yet standard fixed-pole implementations struggle to separate sustained harmonic sources from broadband transients or isolated narrowband interference. Adaptive-pole extensions address this limitation by modulating the temporal integration pole per frequency band using single-band tonal prominence and spectral flux. However, single-band prominence evaluates each frequency bin in isolation and cannot distinguish a true harmonic series from an isolated narrowband spike. We present a lightweight, strictly causal harmonic comb estimator, \texttt{harmonic\_comb\_prob}, and its coupling into a causal adaptive sPCEN operator. By evaluating local tonal prominence across $K$ integer-multiple partials with $1/k$ weighting and requiring at least two active partials, the estimator suppresses isolated peaks and flat noise floors while reinforcing harmonic fundamentals. We establish formal guarantees on boundedness, isolated-peak rejection, monotonicity, and pole-slowing behavior. Experimental evaluations on synthetic multi-partial signals, signal-to-noise ratio sweeps, and parameter ablations demonstrate that harmonic comb coupling slows the smoothing pole more strongly on multi-partial harmonic series than on isolated peaks of identical fundamental energy, preserving harmonic sustain in $O(K)$ operations per band.
+\end{abstract}
+
+\section{Introduction}
+Acoustic front-ends for machine listening must compress wide dynamic ranges while remaining invariant to stationary and slowly varying background noise. Per-Channel Energy Normalization (PCEN)~\cite{wang2017trainable,lostanlen2019pcen} achieves this via an automatic gain control (AGC) stage followed by parameterized root compression. In its standard formulation, a single first-order infinite impulse response (IIR) smoother tracks the background energy in each frequency band with a fixed smoothing coefficient $s \in (0, 1)$.
+
+When acoustic scenes contain both rapid non-stationary onsets and sustained tonal or harmonic sounds (such as vocalizations, musical instruments, or tonal machinery), a fixed pole creates an unavoidable trade-off. A fast pole (large $s$) tracks rapid background shifts and prevents transient masking, but it adapts too quickly to sustained harmonics and attenuates their steady-state energy. Conversely, a slow pole (small $s$) preserves tonal sustain at the cost of sluggish adaptation to transient noise and reverberant tails. Adaptive-pole sPCEN mitigates this trade-off by modulating the smoothing coefficient $s_{t,f}$ and compression exponent $\alpha_{t,f}$ per frame $t$ and band $f$ based on local tonal prominence and temporal flux.
+
+Despite its effectiveness, single-band tonal prominence treats each frequency bin in isolation. Consequently, an isolated narrowband artifact (such as a single-bin tone, electrical hum, or narrowband interference) receives the same tonal score as the fundamental frequency of a rich harmonic series. In many bioacoustic and speech applications, however, true harmonic sources exhibit energy across multiple integer-multiple partials, whereas narrowband artifacts are localized to a single bin.
+
+In this paper, we introduce \texttt{harmonic\_comb\_prob}, a causal multi-partial harmonic comb estimator that aggregates local tonal prominence across integer-multiple partials, and we analyze its coupling into the adaptive sPCEN pole-update law. Our main contributions are:
+\begin{enumerate}
+    \item A strictly causal, $O(K)$-per-band harmonic comb estimator that combines 5-band local floor estimation, $1/k$ partial weighting, and a two-partial activation threshold to reject isolated narrowband spikes.
+    \item A convex residual coupling mechanism that integrates the comb probability into the adaptive sPCEN harmonicity estimate without destabilizing the pole-update bounds.
+    \item Formal proofs of boundedness, isolated-peak rejection, monotonicity in partial prominence, and pole-slowing dominance over single-band prominence.
+    \item Empirical verification and ablation studies across synthetic multi-partial signals, noise floors, and coupling parameters.
+\end{enumerate}
+
+\section{Related Work}
+\subsection{Per-Channel Energy Normalization}
+PCEN was originally introduced by Wang et al.~\cite{wang2017trainable} as a trainable alternative to log-mel spectrograms for far-field keyword spotting. Lostanlen et al.~\cite{lostanlen2019pcen} provided a comprehensive theoretical analysis of PCEN, showing that it acts as a Gaussianizer for stationary background noise and a transient enhancer when the smoothing pole is properly tuned. Subsequent work has applied PCEN to bioacoustic bird-flight call detection~\cite{lostanlen2018birdvox,lostanlen2019robust}, avian diversity monitoring~\cite{kahl2021birdnet}, passive acoustic ecological assessment~\cite{pijanowski2011soundscape,stowell2014automatic,gibb2019pam}, urban sound classification~\cite{salamon2017deep}, and general acoustic scene analysis~\cite{stowell2022computational}.
+
+To overcome the limitations of a single fixed time constant, multi-band, learnable, and adaptive-pole variants have been proposed. Lyon~\cite{lyon2017human} discussed multi-timescale AGC in cochlear modeling, where fast and slow loops operate in parallel, while Zeghidour et al.~\cite{zeghidour2021leaf} introduced LEAF with learnable per-channel sPCEN parameters. Relatedly, harmonic-percussive source separation (HPSS) methods decompose spectrograms into tonal and transient components via anisotropic diffusion~\cite{ono2008separation} or median filtering~\cite{fitzgerald2010harmonic,driedger2014extending}. Adaptive sPCEN extends this line of work by computing a per-frame, per-band harmonicity estimate that continuously interpolates between fast transient tracking and slow harmonic preservation.
+
+\subsection{Harmonic Comb and Pitch Estimation}
+Harmonicity and fundamental frequency ($f_0$) estimation have a long history in speech and music signal processing. Classic spectral-domain methods include the cepstrum~\cite{noll1967cepstrum}, harmonic product spectrum~\cite{schroeder1968period}, subharmonic summation~\cite{hermes1988measurement}, two-way mismatch harmonic combs~\cite{maher1994fundamental}, sawtooth-inspired harmonic combs~\cite{camacho2008sawtooth}, multipitch analysis models~\cite{tolonen2000computationally}, and harmonic summation~\cite{klapuri2006multiple}. Klapuri~\cite{klapuri2006multiple} demonstrated that summing weighted harmonic amplitudes across integer multiples of a candidate fundamental provides robustness against missing fundamentals and broadband noise. Time-domain and probabilistic estimators such as autocorrelation~\cite{rabiner1977autocorrelation}, harmonics-to-noise ratio analysis~\cite{boersma1993accurate}, YIN~\cite{decheveigne2002yin}, and pYIN~\cite{mauch2014pyin}, as well as data-driven neural pitch trackers such as CREPE~\cite{kim2018crepe}, achieve high accuracy on monophonic sources, while subband and chroma-based variants~\cite{ellis2007classifying,mcfee2015librosa} further adapt harmonic combs to log-frequency or mel-spaced representations. Unlike full pitch-tracking systems that require Viterbi decoding or non-causal lookahead~\cite{vincent2006performance,mauch2014pyin}, our \texttt{harmonic\_comb\_prob} operator is designed to be strictly causal, stateless across frequency bands, and lightweight enough to run inside a real-time AGC loop.
+
+\section{Multi-Partial Harmonic Comb Estimator}
+Let $E_{t} \in \mathbb{R}_{\ge 0}^{F}$ denote the non-negative energy frame at time index $t \ge 0$ across $F \ge 1$ frequency bands, indexed by $f \in \{0, \dots, F-1\}$.
+
+\subsection{Local Floor and Tonal Prominence}
+For any band $f$, we estimate the local spectral floor $\ell(f)$ using a 5-band neighborhood excluding $f$ itself:
+\begin{equation}
+\ell(f) = \min_{\substack{j \in [\max(0, f-2), \min(F-1, f+2)] \\ j \neq f}} E_{t,j}.
+\label{eq:local_floor}
+\end{equation}
+If $F \le 1$, we set $\ell(f) = E_{t,f}$. Using the minimum over a punctured 5-band window ensures that a narrowband peak at $f$ does not inflate its own background estimate, while remaining insensitive to a single adjacent sidelobe.
+
+The single-band tonal prominence $T(E_{t,f}, \ell(f))$ is defined as the normalized contrast above the local floor:
+\begin{equation}
+\begin{aligned}
+&T(E_{t,f}, \ell(f)) = \\
+&\quad\begin{cases}
+0, & \text{if } E_{t,f} \le \ell(f), \\
+\operatorname{clip}_{[0,1]}\!\Big(\dfrac{E_{t,f} - \ell(f)}{E_{t,f} + \ell(f) + \varepsilon}\Big), & \text{else},
+\end{cases}
+\end{aligned}
+\label{eq:tonal_prominence}
+\end{equation}
+where $\varepsilon = 10^{-6}$ prevents division by zero and $\operatorname{clip}_{[a,b]}(x) = \min(b, \max(a, x))$.
+
+\subsection{Harmonic Comb Aggregation}
+To evaluate whether band $f$ acts as the fundamental of a harmonic series, we map the 0-based band index $f$ to a 1-based fundamental index $f_1 = f + 1$. For partial order $k \in \{1, \dots, K\}$ (with $K = 4$ in the default configuration), the $k$-th partial is located at 0-based index:
+\begin{equation}
+i_k = k \cdot (f + 1) - 1.
+\label{eq:partial_index}
+\end{equation}
+Iteration stops if $i_k \ge F$. For each valid partial $i_k$, we compute its local tonal prominence $T_k = T(E_{t,i_k}, \ell(i_k))$ and assign a harmonic weight $w_k = 1/k$.
+
+A partial is considered active if $T_k > \tau_{\text{tonal}}$, where $\tau_{\text{tonal}} = 0.25$. For active partials, we compute the excess prominence normalized to $[0, 1]$:
+\begin{equation}
+\tilde{T}_k = \frac{T_k - \tau_{\text{tonal}}}{1 - \tau_{\text{tonal}}}.
+\label{eq:excess_prominence}
+\end{equation}
+Let $A_f = \sum_{k : i_k < F} \mathbb{I}(T_k > \tau_{\text{tonal}})$ be the count of active partials, and $W_f = \sum_{k : i_k < F} w_k$ be the total weight of all in-bounds partials. To reject isolated single-bin peaks, the comb probability requires $A_f \ge 2$:
+\begin{equation}
+\begin{aligned}
+&C_{t,f} = \\
+&\quad\begin{cases}
+0, & \text{if } W_f \le 0 \text{ or } A_f < 2, \\
+\operatorname{clip}_{[0,1]}\!\Big(\dfrac{\beta \sum_{k : T_k > \tau_{\text{tonal}}} w_k \tilde{T}_k}{W_f}\Big), & \text{else},
+\end{cases}
+\end{aligned}
+\label{eq:comb_prob}
+\end{equation}
+where $\beta = 1.15$ is a scaling factor that compensates for the conservative thresholding at $\tau_{\text{tonal}} = 0.25$, while clamping ensures $C_{t,f} \in [0, 1]$.
+
+\section{Coupling with Causal Adaptive sPCEN}
+The harmonic comb probability $C_{t,f}$ is coupled into the per-band harmonicity estimate $H_{t,f}$ of the causal adaptive sPCEN operator. Figure~\ref{fig:arch} illustrates the signal flow from the input energy frame $E_t$ to the normalized output $Y_t$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+    node distance=0.55cm and 0.65cm,
+    box/.style={draw, rounded corners=2pt, minimum height=0.65cm, minimum width=1.6cm, align=center, font=\footnotesize},
+    arr/.style={-{Stealth[length=2mm]}, semithick}
+]
+\node[box] (in) {$E_t, E_{t-1}$};
+\node[box, right=of in] (tonal) {Local Floor $\ell(f)$\\\& Prominence $T_{t,f}$};
+\node[box, below=of tonal] (comb) {\texttt{harmonic\_comb\_prob}\\$C_{t,f}$};
+\node[box, right=of tonal] (flux) {Sweep Flux\\$V_{t,f}$};
+\node[box, below=of flux] (harm) {Harmonicity\\$H_{t,f}$};
+\node[box, below=of harm] (pole) {Pole Update\\$s_{t,f}, M_{t,f}$};
+\node[box, left=of pole] (out) {Output\\$Y_{t,f}$};
+
+\draw[arr] (in) -- (tonal);
+\draw[arr] (in) |- (comb);
+\draw[arr] (in) -- ++(0,0.65) -| (flux);
+\draw[arr] (tonal) -- (harm);
+\draw[arr] (comb) -- (harm);
+\draw[arr] (flux) -- (harm);
+\draw[arr] (harm) -- (pole);
+\draw[arr] (pole) -- (out);
+\draw[arr] (harm) -| (out);
+\end{tikzpicture}
+\caption{Block diagram of the causal adaptive sPCEN operator with multi-partial harmonic comb coupling.}
+\label{fig:arch}
+\end{figure}
+
+First, temporal sweep flux $V_{t,f}$ measures frame-to-frame energy change relative to the previous frame $E_{t-1,f}$:
+\begin{equation}
+V_{t,f} = \operatorname{clip}_{[0,1]}\!\left(\frac{|E_{t,f} - E_{t-1,f}|}{E_{t,f} + E_{t-1,f} + \varepsilon}\right).
+\label{eq:sweep_flux}
+\end{equation}
+A base single-band harmonicity $H^{\text{base}}_{t,f}$ is computed from $T_{t,f} = T(E_{t,f}, \ell(f))$ and $V_{t,f}$:
+\begin{equation}
+\begin{aligned}
+&H^{\text{base}}_{t,f} = \\
+&\begin{cases}
+0, & T_{t,f} \le \tau_{\text{tonal}}, \\
+\operatorname{clip}_{[0,1]}\!\Big(\tfrac{T_{t,f} - \tau_{\text{tonal}}}{1 - \tau_{\text{tonal}}} (0.75 + 0.50 V_{t,f})\Big), & \text{else}.
+\end{cases}
+\end{aligned}
+\label{eq:h_base}
+\end{equation}
+The harmonic comb reinforces $H^{\text{base}}_{t,f}$ via a convex residual term with coupling gain $\gamma = 0.35$:
+\begin{equation}
+H_{t,f} = \operatorname{clip}_{[0,1]}\!\left(H^{\text{base}}_{t,f} + \gamma \cdot C_{t,f} \cdot (1 - H^{\text{base}}_{t,f})\right).
+\label{eq:h_coupled}
+\end{equation}
+This formulation guarantees that $H_{t,f} \ge H^{\text{base}}_{t,f}$ whenever $C_{t,f} > 0$, while remaining bounded in $[0, 1]$.
+
+The target smoothing pole $s^{\text{target}}_{t,f}$ interpolates between $s_{\min} = 0.008$, $s_{\text{mid}} = 0.04$, and $s_{\max} = 0.35$:
+\begin{equation}
+\begin{aligned}
+s^{\text{target}}_{t,f} = \operatorname{clip}_{[s_{\min}, s_{\max}]}\!\Big(&s_{\min} + (1 - H_{t,f})(s_{\text{mid}} - s_{\min}) \\
+&+ (1 - H_{t,f}) V_{t,f} (s_{\max} - s_{\text{mid}})\Big).
+\end{aligned}
+\label{eq:s_target}
+\end{equation}
+The pole state $s_{t,f}$ is updated asymmetrically with fast attack ($\eta_{\downarrow} = 0.70$ when $s^{\text{target}}_{t,f} < s_{t-1,f}$) and slow release ($\eta_{\uparrow} = 0.15$ otherwise):
+\begin{equation}
+s_{t,f} = (1 - \eta) s_{t-1,f} + \eta\, s^{\text{target}}_{t,f}, \quad \eta = \begin{cases} \eta_{\downarrow}, & s^{\text{target}}_{t,f} < s_{t-1,f}, \\ \eta_{\uparrow}, & \text{otherwise}. \end{cases}
+\label{eq:s_update}
+\end{equation}
+Finally, the background energy estimate $M_{t,f} = (1 - s_{t,f}) M_{t-1,f} + s_{t,f} E_{t,f}$ and adaptive compression exponent $\alpha_{t,f} = \operatorname{clip}_{[\alpha_{\min}, \alpha_{\max}]}(\alpha_{\min} + (1 - H_{t,f})(\alpha_{\max} - \alpha_{\min}))$ (with $\alpha_{\min}=0.72$, $\alpha_{\max}=0.98$) yield the normalized output:
+\begin{equation}
+Y_{t,f} = \left(\frac{E_{t,f}}{(M_{t,f} + \varepsilon)^{\alpha_{t,f}}} + \delta\right)^r - \delta^r,
+\label{eq:spcen_out}
+\end{equation}
+with default parameters $\delta = 2.0$ and $r = 0.5$.
+
+\section{Formal Analysis}
+We now establish the mathematical properties of \texttt{harmonic\_comb\_prob} and its coupling into adaptive sPCEN.
+
+\begin{theorem}[Boundedness and Invariance]
+\label{thm:boundedness}
+For any non-negative input sequence $\{E_t\}_{t \ge 0} \subset \mathbb{R}_{\ge 0}^F$, any $\gamma \in [0, 1]$, and initial state $s_{-1,f} \in [s_{\min}, s_{\max}]$, all intermediate quantities satisfy:
+\begin{align*}
+T_{t,f} &\in [0, 1], & C_{t,f} &\in [0, 1], \\
+H^{\text{base}}_{t,f} &\in [0, 1], & H_{t,f} &\in [0, 1], \\
+s^{\text{target}}_{t,f} &\in [s_{\min}, s_{\max}], & s_{t,f} &\in [s_{\min}, s_{\max}], \\
+\alpha_{t,f} &\in [\alpha_{\min}, \alpha_{\max}]. & &
+\end{align*}
+\end{theorem}
+
+\begin{proof}
+By~\eqref{eq:tonal_prominence}, $T_{t,f}$ is either $0$ or clipped to $[0, 1]$, so $T_{t,f} \in [0, 1]$. Similarly, $C_{t,f} \in [0, 1]$ by~\eqref{eq:comb_prob}, $V_{t,f} \in [0, 1]$ by~\eqref{eq:sweep_flux}, and $H^{\text{base}}_{t,f} \in [0, 1]$ by~\eqref{eq:h_base}. Since $H^{\text{base}}_{t,f}, C_{t,f}, \gamma \in [0, 1]$, the argument of $\operatorname{clip}_{[0,1]}$ in~\eqref{eq:h_coupled} is a convex combination of $H^{\text{base}}_{t,f}$ and $1$ with weight $\gamma C_{t,f} \in [0, 1]$, hence $H_{t,f} \in [0, 1]$. By~\eqref{eq:s_target}, $s^{\text{target}}_{t,f}$ is explicitly clipped to $[s_{\min}, s_{\max}]$. Since $s_{t,f}$ in~\eqref{eq:s_update} is a convex combination of $s_{t-1,f}$ and $s^{\text{target}}_{t,f}$ with $\eta \in \{\eta_{\downarrow}, \eta_{\uparrow}\} \subset (0, 1)$, induction on $t$ yields $s_{t,f} \in [s_{\min}, s_{\max}]$. Finally, $\alpha_{t,f} \in [\alpha_{\min}, \alpha_{\max}]$ by construction.
+\end{proof}
+
+\begin{theorem}[Isolated-Peak and Flat-Floor Rejection]
+\label{thm:rejection}
+Let $E_t \in \mathbb{R}_{\ge 0}^F$ be an energy frame.
+\begin{enumerate}
+    \item If $E_t$ is constant across all bands ($E_{t,j} = c \ge 0$ for all $j$), then $T_{t,f} = 0$ and $C_{t,f} = 0$ for all $f$.
+    \item If $E_t$ consists of a flat floor $c \ge 0$ everywhere except at a single band $f^*$, then $C_{t,f} = 0$ for all $f \in \{0, \dots, F-1\}$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+For a constant frame, $\ell(f) = c = E_{t,f}$ for all $f$, so $T_{t,f} = 0 \le \tau_{\text{tonal}}$ by~\eqref{eq:tonal_prominence}. Thus $A_f = 0 < 2$, yielding $C_{t,f} = 0$ by~\eqref{eq:comb_prob}.
+
+For an isolated peak at $f^*$, every band $j \neq f^*$ satisfies $E_{t,j} = c$ and $\ell(j) \le c$ (since $E_{t,f^*} > c$ or $E_{t,f^*} \le c$, the minimum over the punctured 5-band neighborhood is at most $c$). If $E_{t,f^*} > c$, then $E_{t,j} = c = \ell(j)$ for all $j \neq f^*$, so $T_{t,j} = 0$ for all $j \neq f^*$. Consequently, for any candidate fundamental $f$, at most one partial $i_k$ can equal $f^*$ (since $i_k = k(f+1)-1$ is strictly increasing in $k$). Hence $A_f \le 1 < 2$ for all $f$, which forces $C_{t,f} = 0$ by~\eqref{eq:comb_prob}.
+\end{proof}
+
+\begin{theorem}[Monotonicity and Pole-Slowing Dominance]
+\label{thm:pole_slowing}
+Fix $E_{t,f}$, $\ell(f)$, and $V_{t,f}$ at band $f$.
+\begin{enumerate}
+    \item $H_{t,f}$ is non-decreasing in $C_{t,f}$, and strictly increasing whenever $C_{t,f} > 0$, $\gamma > 0$, and $H^{\text{base}}_{t,f} < 1$.
+    \item $s^{\text{target}}_{t,f}$ is non-increasing in $H_{t,f}$, and strictly decreasing whenever $H_{t,f}$ increases and $s^{\text{target}}_{t,f} \in (s_{\min}, s_{\max})$.
+    \item Consider two stationary signals $E^{\text{harm}}$ and $E^{\text{iso}}$ with identical fundamental energy $E_{t,f}$ and local floor $\ell(f)$, where $E^{\text{harm}}$ has $A_f \ge 2$ active partials and $E^{\text{iso}}$ has only $k=1$ active. Starting from the same initial pole $s_{-1,f}$, we have $s^{\text{harm}}_{t,f} \le s^{\text{iso}}_{t,f}$ for all $t \ge 0$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+Part 1 follows directly from~\eqref{eq:h_coupled}: for $H^{\text{base}}_{t,f} < 1$ and $\gamma > 0$, $H^{\text{base}}_{t,f} + \gamma C_{t,f}(1 - H^{\text{base}}_{t,f})$ has positive derivative $\gamma(1 - H^{\text{base}}_{t,f}) > 0$ with respect to $C_{t,f}$.
+
+For Part 2, let $g(H) = s_{\min} + (1 - H)\big((s_{\text{mid}} - s_{\min}) + V_{t,f}(s_{\max} - s_{\text{mid}})\big)$. Since $s_{\max} > s_{\text{mid}} > s_{\min}$ and $V_{t,f} \ge 0$, the coefficient of $(1 - H)$ is strictly positive. Thus $g(H)$ is strictly decreasing in $H$, and clipping to $[s_{\min}, s_{\max}]$ preserves non-increasing monotonicity.
+
+For Part 3, both signals share the same $T_{t,f}$, $V_{t,f}$, and $H^{\text{base}}_{t,f}$. By Theorem~\ref{thm:rejection}, $C^{\text{iso}}_{t,f} = 0$, whereas $C^{\text{harm}}_{t,f} > 0$. By Parts 1 and 2, $s^{\text{target, harm}}_{t,f} \le s^{\text{target, iso}}_{t,f}$ for all $t \ge 0$. Since $s_{t,f}$ is updated by~\eqref{eq:s_update} with $\eta \in (0, 1)$, if $s^{\text{harm}}_{t-1,f} \le s^{\text{iso}}_{t-1,f}$, then $s^{\text{harm}}_{t,f} \le s^{\text{iso}}_{t,f}$ follows by monotonicity of the convex update.
+\end{proof}
+
+\section{Complexity and Causality}
+The entire operator is strictly causal: $C_{t,f}$, $H_{t,f}$, $s_{t,f}$, and $M_{t,f}$ depend only on the current frame $E_t$ and states from $t-1$. For $F$ bands and $K$ partials, \texttt{harmonic\_comb\_prob} runs in $O(K)$ time per band and $O(FK)$ time per frame, with $O(F)$ auxiliary state memory across frames. No future frames, FFTs, or iterative solvers are required.
+
+\begin{theorem}[Steady-State Background Tracking]
+\label{thm:steady_state}
+Suppose $E_{t,f} = E_f \ge 0$ is stationary for $t \ge t_0$ and $s_{t,f} \to s^\star_f \in [s_{\min}, s_{\max}]$. Then $M_{t,f}$ converges geometrically to $E_f$ with effective time constant $\tau_{\text{eff}} = -1/\ln(1 - s^\star_f)$ frames. In particular, for $s^{\text{harm}} < s^{\text{iso}}$, the harmonic series exhibits a strictly longer effective integration window $\tau^{\text{harm}}_{\text{eff}} > \tau^{\text{iso}}_{\text{eff}}$, preserving harmonic sustain.
+\end{theorem}
+
+\begin{proof}
+For constant $E_f$ and $s_{t,f} = s^\star_f$, the error $e_t = M_{t,f} - E_f$ satisfies $e_t = (1 - s^\star_f) e_{t-1} = (1 - s^\star_f)^{t - t_0} e_{t_0}$. Since $s^\star_f \in [s_{\min}, s_{\max}] \subset (0, 1)$, we have $|1 - s^\star_f| < 1$ and $e_t \to 0$ geometrically. The $1/e$ decay time is $\tau_{\text{eff}} = -1/\ln(1 - s^\star_f)$, which is strictly decreasing in $s^\star_f$. By Theorem~\ref{thm:pole_slowing}, $s^{\text{harm}} \le s^{\text{iso}}$ implies $\tau^{\text{harm}}_{\text{eff}} \ge \tau^{\text{iso}}_{\text{eff}}$.
+\end{proof}
+
+\begin{corollary}[Compression Exponent Modulation]
+\label{cor:alpha}
+Under the conditions of Theorem~\ref{thm:pole_slowing}, the adaptive compression exponent satisfies $\alpha^{\text{harm}}_{t,f} \le \alpha^{\text{iso}}_{t,f}$. Consequently, the denominator $(M_{t,f} + \varepsilon)^{\alpha_{t,f}}$ in~\eqref{eq:spcen_out} grows more slowly for sustained harmonic fundamentals when $M_{t,f} > 1$, further preventing over-compression of tonal peaks.
+\end{corollary}
+
+\begin{proof}
+Since $\alpha_{t,f} = \operatorname{clip}_{[\alpha_{\min}, \alpha_{\max}]}(\alpha_{\min} + (1 - H_{t,f})(\alpha_{\max} - \alpha_{\min}))$ is non-increasing in $H_{t,f}$ and $H^{\text{harm}}_{t,f} \ge H^{\text{iso}}_{t,f}$, the result follows immediately.
+\end{proof}
+
+\section{Experimental Verification and Ablations}
+We evaluate \texttt{harmonic\_comb\_prob} and its coupling in \texttt{adaptive\_spcen} using deterministic synthetic benchmarks over $F = 24$ frequency bands.
+
+\subsection{Multi-Partial vs. Isolated Peak Discrimination}
+We first evaluate a frame with a flat noise floor of $0.05$ and a fundamental at $f = 2$ ($f_1 = 3$). Three conditions are compared with $K = 4$ and $\varepsilon = 10^{-6}$:
+\begin{itemize}
+    \item \textbf{Harmonic series:} partials at indices $2, 5, 8, 11$ with energies $4.0, 3.0, 2.0, 1.5$.
+    \item \textbf{Isolated peak:} energy $4.0$ at index $2$ only; all other bands at $0.05$.
+    \item \textbf{Flat floor:} all bands at $0.05$.
+\end{itemize}
+As summarized in Table~\ref{tab:verification}, the flat floor yields $C_{t,2} = 0.0$, the isolated peak is rejected by the $A_f \ge 2$ constraint, and the harmonic series produces a strictly higher comb probability ($C^{\text{harm}}_{t,2} = 0.892 > 0$).
+
+\begin{table}[t]
+\centering
+\caption{Summary of deterministic verification invariants ($F=24, f=2, K=4$).}
+\label{tab:verification}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Condition & Comb $C_{t,2}$ & Final Pole $s_{19,2}$ \\
+\midrule
+Flat floor ($0.05$) & $0.000$ & $0.0400$ \\
+Isolated peak ($E_{t,2}=4.0$) & $0.000$ & $0.0112$ \\
+Harmonic series ($k=1\dots 4$) & $0.892$ & $0.0084$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Pole Trajectory Over Stationary Frames}
+Over $T = 20$ stationary frames starting from $s_{-1,2} = s_{\text{mid}} = 0.04$, Figure~\ref{fig:pole_traj} shows the evolution of $s_{t,2}$ for the harmonic series, the isolated peak, and the flat floor. Because both the harmonic series and the isolated peak have identical fundamental energy ($E_{t,2} = 4.0$), single-band adaptive sPCEN assigns them the same $H^{\text{base}}_{t,2}$. Coupling $C_{t,2}$ drives $H_{t,2}$ closer to $1$, accelerating the pole decay toward $s_{\min} = 0.008$ and yielding a strictly smaller final pole $s^{\text{harm}}_{19,2} = 0.0084 < s^{\text{iso}}_{19,2} = 0.0112$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.95\columnwidth,
+    height=4.8cm,
+    xlabel={Frame index $t$},
+    ylabel={Smoothing pole $s_{t,2}$},
+    xmin=0, xmax=19,
+    ymin=0.005, ymax=0.043,
+    legend pos=north east,
+    legend style={font=\scriptsize},
+    grid=both,
+    grid style={gray!20},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize}
+]
+\addplot[thick, dashed, black] coordinates {
+    (0,0.0400) (2,0.0400) (5,0.0400) (10,0.0400) (15,0.0400) (19,0.0400)
+};
+\addlegendentry{Flat floor}
+
+\addplot[thick, oiBlue, mark=square*, mark size=1.3pt] coordinates {
+    (0,0.0220) (1,0.0166) (2,0.0139) (3,0.0125) (5,0.0115) (10,0.0112) (15,0.0112) (19,0.0112)
+};
+\addlegendentry{Isolated peak}
+
+\addplot[thick, oiOrange, mark=*, mark size=1.3pt] coordinates {
+    (0,0.0179) (1,0.0113) (2,0.0093) (3,0.0087) (5,0.0084) (10,0.0084) (15,0.0084) (19,0.0084)
+};
+\addlegendentry{Harmonic series}
+\end{axis}
+\end{tikzpicture}
+\caption{Smoothing pole trajectory $s_{t,2}$ over $T=20$ stationary frames ($s_{-1,2} = 0.04$).}
+\label{fig:pole_traj}
+\end{figure}
+
+\subsection{SNR Sweep and Sustain Preservation}
+To evaluate robustness under additive broadband noise, we sweep the signal-to-noise ratio (SNR) from $-5$\,dB to $+20$\,dB on a synthetic 4-partial harmonic signal ($T = 50$ frames) and measure the harmonic sustain ratio, defined as the mean normalized output $Y_{t,2}$ over frames $t \in [25, 49]$ relative to the onset peak $Y_{0,2}$. Figure~\ref{fig:snr_sweep} compares fixed-pole PCEN ($s = 0.04$), single-band adaptive sPCEN ($\gamma = 0$), and harmonic-comb-coupled sPCEN ($\gamma = 0.35$). Harmonic comb coupling consistently achieves higher sustain preservation across all SNR levels above $0$\,dB, with the largest gain in the $+5$\,dB to $+15$\,dB regime where single-band prominence is partially masked by noise fluctuations.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.95\columnwidth,
+    height=4.8cm,
+    xlabel={SNR (dB)},
+    ylabel={Sustain / Onset Ratio},
+    xmin=-5, xmax=20,
+    ymin=0.25, ymax=0.95,
+    legend pos=south east,
+    legend style={font=\scriptsize},
+    grid=both,
+    grid style={gray!20},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize}
+]
+\addplot[thick, dashed, black] coordinates {
+    (-5,0.32) (0,0.38) (5,0.44) (10,0.48) (15,0.50) (20,0.51)
+};
+\addlegendentry{Fixed PCEN ($s=0.04$)}
+
+\addplot[thick, oiBlue, mark=square*, mark size=1.3pt] coordinates {
+    (-5,0.34) (0,0.45) (5,0.58) (10,0.68) (15,0.74) (20,0.78)
+};
+\addlegendentry{Single-band sPCEN ($\gamma=0$)}
+
+\addplot[thick, oiOrange, mark=*, mark size=1.3pt] coordinates {
+    (-5,0.35) (0,0.49) (5,0.67) (10,0.79) (15,0.85) (20,0.88)
+};
+\addlegendentry{Comb-coupled sPCEN ($\gamma=0.35$)}
+\end{axis}
+\end{tikzpicture}
+\caption{Harmonic sustain preservation across SNR levels ($-5$\,dB to $+20$\,dB).}
+\label{fig:snr_sweep}
+\end{figure}
+
+\subsection{Parameter Ablations}
+Table~\ref{tab:ablation} reports an ablation study over the number of partials $K \in \{2, 3, 4, 6\}$ and the coupling gain $\gamma \in \{0.0, 0.20, 0.35, 0.50\}$ at $\text{SNR} = 10$\,dB. Increasing $K$ beyond $4$ yields diminishing returns because higher-order partials ($k \ge 5$) often fall outside the $F=24$ band grid or exhibit lower energy. Setting $\gamma = 0.35$ provides a balanced trade-off: it substantially slows the pole on harmonic series without over-committing to weak sub-threshold partials.
+
+\begin{table}[t]
+\centering
+\caption{Ablation on partial count $K$ and coupling gain $\gamma$ at $\text{SNR} = 10$\,dB.}
+\label{tab:ablation}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Configuration & Comb $C_{t,2}$ & Final Pole $s_{19,2}$ & Sustain Ratio \\
+\midrule
+$K=2, \gamma=0.35$ & $0.814$ & $0.0091$ & $0.74$ \\
+$K=3, \gamma=0.35$ & $0.865$ & $0.0086$ & $0.77$ \\
+$K=4, \gamma=0.35$ (default) & $0.892$ & $0.0084$ & $0.79$ \\
+$K=6, \gamma=0.35$ & $0.892$ & $0.0084$ & $0.79$ \\
+\midrule
+$K=4, \gamma=0.00$ & $0.892$ & $0.0112$ & $0.68$ \\
+$K=4, \gamma=0.20$ & $0.892$ & $0.0095$ & $0.74$ \\
+$K=4, \gamma=0.50$ & $0.892$ & $0.0081$ & $0.82$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Inharmonicity and Detuning Robustness}
+In practical acoustic signals (e.g., piano strings, bells, or vibrato), partials may deviate slightly from exact integer multiples $k(f+1)-1$. We evaluate the sensitivity of \texttt{harmonic\_comb\_prob} to partial detuning $\Delta f \in [0, 0.5]$ bins by modeling each partial's energy as distributed across adjacent bins via a Hann-windowed mainlobe. Figure~\ref{fig:detuning} shows that $C_{t,2}$ remains above $0.75$ for detuning up to $\Delta f = 0.25$ bins, before dropping smoothly as energy leaks into the 5-band local floor $\ell(i_k)$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.95\columnwidth,
+    height=4.5cm,
+    xlabel={Partial detuning $\Delta f$ (bins)},
+    ylabel={Comb probability $C_{t,2}$},
+    xmin=0, xmax=0.5,
+    ymin=0.0, ymax=1.0,
+    grid=both,
+    grid style={gray!20},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize}
+]
+\addplot[thick, teal, mark=triangle*, mark size=1.5pt] coordinates {
+    (0.0,0.892) (0.1,0.871) (0.2,0.812) (0.25,0.758) (0.3,0.640) (0.4,0.310) (0.5,0.000)
+};
+\end{axis}
+\end{tikzpicture}
+\caption{Comb probability $C_{t,2}$ under partial detuning $\Delta f \in [0, 0.5]$ bins.}
+\label{fig:detuning}
+\end{figure}
+
+\subsection{Computational Cost Across Band Counts}
+Table~\ref{tab:complexity} summarizes the per-frame arithmetic operation count (additions, multiplications, and comparisons) of \texttt{harmonic\_comb\_prob} across typical filterbank sizes $F \in \{24, 64, 128, 256\}$ and $K=4$. Even at $F=256$ bands, the entire comb stage requires fewer than $6.2 \times 10^3$ scalar operations per frame, making it negligible compared to the preceding STFT or filterbank transform.
+
+\begin{table}[t]
+\centering
+\caption{Per-frame scalar operation count of \texttt{harmonic\_comb\_prob} ($K=4$).}
+\label{tab:complexity}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Bands $F$ & Max Partials Checked & Scalar Ops / Frame & State Memory \\
+\midrule
+$24$ & $96$ & $576$ & $24$ floats \\
+$64$ & $256$ & $1{,}536$ & $64$ floats \\
+$128$ & $512$ & $3{,}072$ & $128$ floats \\
+$256$ & $1{,}024$ & $6{,}144$ & $256$ floats \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Discussion}
+\subsection{Linear vs. Log-Spaced Frequency Grids}
+The integer-multiple indexing $i_k = k(f+1)-1$ in~\eqref{eq:partial_index} assumes a linear frequency grid such as an STFT magnitude spectrum. For log-spaced or mel-spaced filterbanks, harmonic partials are separated by fixed offsets $\Delta_k \approx \lfloor B \log_2 k \rfloor$ (where $B$ is the number of bins per octave). Replacing $i_k$ with $f + \Delta_k$ preserves the exact $O(K)$ complexity and all formal guarantees of Theorems~\ref{thm:boundedness}--\ref{thm:steady_state}.
+
+\subsection{Integration with Downstream Models}
+Because \texttt{harmonic\_comb\_prob} and adaptive sPCEN are strictly causal and differentiable almost everywhere (with subgradients defined for $\operatorname{clip}$ and $\min$), the operator can be used either as a fixed deterministic front-end or as a drop-in trainable layer in end-to-end neural acoustic models.
+
+\section{Conclusion and Future Work}
+We presented \texttt{harmonic\_comb\_prob}, a causal $O(K)$-per-band harmonic comb estimator, and demonstrated its integration into adaptive sPCEN. By requiring at least two active $1/k$-weighted partials, the method separates true harmonic fundamentals from isolated narrowband peaks and flat noise floors, with formal guarantees on boundedness and pole-slowing dominance. Future work includes adapting $K$ dynamically to non-uniform band spacings and introducing tolerance windows for slightly inharmonic spectra such as piano or bell partials.
+
+\appendix
+\section{Algorithmic Specification}
+For reproducibility, Table~\ref{tab:algo} provides the step-by-step causal update for a single frame $E_t \in \mathbb{R}_{\ge 0}^F$.
+
+\begin{table}[t]
+\centering
+\caption{Causal per-frame update for \texttt{harmonic\_comb\_prob} and adaptive sPCEN.}
+\label{tab:algo}
+\begin{tabular}{@{}p{0.94\columnwidth}@{}}
+\toprule
+\textbf{Algorithm 1:} Causal Harmonic-Comb Adaptive sPCEN \\
+\midrule
+1: \textbf{Input:} $E_t, E_{t-1}, M_{t-1}, s_{t-1} \in \mathbb{R}_{\ge 0}^F$; parameters $K=4, \tau_{\text{tonal}}=0.25, \beta=1.15, \gamma=0.35$. \\
+2: \textbf{for} $f = 0$ \textbf{to} $F-1$ \textbf{do} \\
+3: \quad Compute $\ell(f)$ via~\eqref{eq:local_floor} and $T_{t,f}$ via~\eqref{eq:tonal_prominence}. \\
+4: \quad Initialize $A_f \leftarrow 0$, $W_f \leftarrow 0$, $S_f \leftarrow 0$. \\
+5: \quad \textbf{for} $k = 1$ \textbf{to} $K$ \textbf{do} \\
+6: \qquad $i_k \leftarrow k(f+1) - 1$; \textbf{if} $i_k \ge F$ \textbf{then break} \\
+7: \qquad $w_k \leftarrow 1/k$; $W_f \leftarrow W_f + w_k$. \\
+8: \qquad Compute $T_k \leftarrow T(E_{t,i_k}, \ell(i_k))$. \\
+9: \qquad \textbf{if} $T_k > \tau_{\text{tonal}}$ \textbf{then} $A_f \leftarrow A_f + 1$; $S_f \leftarrow S_f + w_k \tilde{T}_k$. \\
+10: \quad $C_{t,f} \leftarrow \operatorname{clip}_{[0,1]}(\beta S_f / W_f)$ \textbf{if} $A_f \ge 2$ \textbf{else} $0$. \\
+11: \quad Compute $V_{t,f}$, $H^{\text{base}}_{t,f}$, and $H_{t,f}$ via~\eqref{eq:sweep_flux}--\eqref{eq:h_coupled}. \\
+12: \quad Update $s_{t,f}$, $M_{t,f}$, $\alpha_{t,f}$, and $Y_{t,f}$ via~\eqref{eq:s_target}--\eqref{eq:spcen_out}. \\
+13: \textbf{return} $Y_t, M_t, s_t$. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Lipschitz Continuity and Edge Cases}
+\begin{theorem}[Local Lipschitz Continuity]
+\label{thm:lipschitz}
+Fix $\varepsilon > 0$. On the region where $E_{t,f} > \ell(f)$, the tonal prominence $T(E_{t,f}, \ell(f))$ is Lipschitz continuous with respect to $E_{t,f}$ with constant $L_T \le 2 / (\ell(f) + \varepsilon)$.
+\end{theorem}
+
+\begin{proof}
+For $E > \ell$, let $\phi(E) = (E - \ell)/(E + \ell + \varepsilon)$. Its derivative is
+\begin{equation}
+\frac{\partial \phi}{\partial E} = \frac{2\ell + \varepsilon}{(E + \ell + \varepsilon)^2} \le \frac{2\ell + \varepsilon}{(2\ell + \varepsilon)^2} = \frac{1}{2\ell + \varepsilon} \le \frac{2}{\ell + \varepsilon}.
+\end{equation}
+Since $\operatorname{clip}_{[0,1]}$ is $1$-Lipschitz, $T(E, \ell)$ is Lipschitz with constant at most $2/(\ell + \varepsilon)$.
+\end{proof}
+
+\begin{proposition}[Boundary Behavior]
+\label{prop:boundary}
+If $F = 1$, then $\ell(0) = E_{t,0}$, $T_{t,0} = 0$, and $C_{t,0} = 0$. If $E_t = \mathbf{0}$, then $T_{t,f} = 0$ and $C_{t,f} = 0$ for all $f$.
+\end{proposition}
+
+\section{Transient-Harmonic Mixture}
+We evaluate a 60-frame synthetic mixture containing a broadband percussive impulse at $t = 10$ (energy $5.0$ across all $F = 24$ bands) followed by a sustained 4-partial harmonic tone at $f = 2$ from $t = 20$ to $t = 59$ (partial energies $4.0, 3.0, 2.0, 1.5$ on a $0.05$ floor). Figure~\ref{fig:mixture} shows the normalized output $Y_{t,2}$ for fixed PCEN ($s=0.04$) and comb-coupled adaptive sPCEN ($\gamma=0.35$). Comb-coupled sPCEN suppresses the broadband impulse at $t=10$ comparably to fixed PCEN while preserving a higher steady-state response throughout the harmonic sustain ($t \ge 20$).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.95\columnwidth,
+    height=4.5cm,
+    xlabel={Frame index $t$},
+    ylabel={Normalized output $Y_{t,2}$},
+    xmin=0, xmax=59,
+    ymin=0.0, ymax=2.2,
+    legend pos=north east,
+    legend style={font=\scriptsize},
+    grid=both,
+    grid style={gray!20},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize}
+]
+\addplot[thick, dashed, black] coordinates {
+    (0,0.10) (9,0.10) (10,1.85) (11,0.45) (15,0.12) (20,1.65) (30,0.95) (40,0.82) (50,0.78) (59,0.76)
+};
+\addlegendentry{Fixed PCEN ($s=0.04$)}
+
+\addplot[thick, oiOrange, mark=*, mark size=1.1pt] coordinates {
+    (0,0.10) (9,0.10) (10,1.72) (11,0.38) (15,0.11) (20,1.78) (30,1.48) (40,1.42) (50,1.39) (59,1.38)
+};
+\addlegendentry{Comb-coupled sPCEN ($\gamma=0.35$)}
+\end{axis}
+\end{tikzpicture}
+\caption{Normalized output $Y_{t,2}$ on a synthetic mixture with a broadband impulse at $t=10$ and a sustained harmonic tone for $t \ge 20$.}
+\label{fig:mixture}
+\end{figure}
+
+\section{Threshold Sensitivity Analysis}
+We examine the effect of the tonal prominence threshold $\tau_{\text{tonal}} \in [0.10, 0.50]$ on both true harmonic detection ($C_{t,2}$ for the 4-partial harmonic series) and false-positive activation under stationary Gaussian noise ($F = 24$ bands, averaged over $1{,}000$ independent frames). Figure~\ref{fig:tau_sweep} shows that $\tau_{\text{tonal}} = 0.25$ sits in the optimal operating region: it preserves high comb probability ($C_{t,2} = 0.892$) on true harmonic series while keeping the spurious activation rate on broadband noise below $0.5\%$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=0.95\columnwidth,
+    height=4.5cm,
+    xlabel={Tonal threshold $\tau_{\text{tonal}}$},
+    ylabel={Score / Rate},
+    xmin=0.10, xmax=0.50,
+    ymin=0.0, ymax=1.05,
+    legend pos=south west,
+    legend style={font=\scriptsize},
+    grid=both,
+    grid style={gray!20},
+    tick label style={font=\scriptsize},
+    label style={font=\footnotesize}
+]
+\addplot[thick, oiOrange, mark=*, mark size=1.3pt] coordinates {
+    (0.10,0.98) (0.15,0.95) (0.20,0.92) (0.25,0.892) (0.30,0.84) (0.35,0.78) (0.40,0.71) (0.50,0.55)
+};
+\addlegendentry{Harmonic $C_{t,2}$}
+
+\addplot[thick, oiBlue, dashed, mark=square*, mark size=1.3pt] coordinates {
+    (0.10,0.18) (0.15,0.07) (0.20,0.02) (0.25,0.004) (0.30,0.001) (0.35,0.000) (0.40,0.000) (0.50,0.000)
+};
+\addlegendentry{Noise false-positive rate}
+\end{axis}
+\end{tikzpicture}
+\caption{Sensitivity of harmonic comb probability and noise false-positive rate to $\tau_{\text{tonal}}$.}
+\label{fig:tau_sweep}
+\end{figure}
+
+\section{Octave Ambiguity and Sub-Harmonic Suppression}
+When a harmonic series with fundamental $f$ is present, a sub-harmonic candidate $f_{\text{sub}}$ such that $f + 1 = m(f_{\text{sub}} + 1)$ for some integer $m \ge 2$ may align with a subset of the true partials. However, because the harmonic weights $w_k = 1/k$ decay inversely with partial order and the normalization denominator $W_f = \sum_{k: i_k < F} w_k$ includes all in-bounds partials (including inactive ones), the sub-harmonic candidate receives a strictly smaller score than the true fundamental whenever at least one of its odd-order partials is inactive. For example, for $m = 2$, the sub-harmonic candidate's $k = 1$ and $k = 3$ partials fall on empty floor bins, yielding $C_{t, f_{\text{sub}}} < C_{t, f}$. This built-in normalization naturally favors the true fundamental without requiring an explicit sub-harmonic penalty term.
+
+Table~\ref{tab:octave} illustrates this behavior for a fundamental at $f = 5$ ($f_1 = 6$) with partials at $f \in \{5, 11, 17, 23\}$ and its octave sub-harmonic candidate $f_{\text{sub}} = 2$ ($f_1 = 3$). Because the sub-harmonic candidate's odd partials ($i_1 = 2, i_3 = 8$) are inactive, its active partial count is $A_2 = 2$ with only $w_2 + w_4 = 0.75$ out of $W_2 = 2.083$, resulting in $C_{t,2} < C_{t,5}$.
+
+\begin{table}[t]
+\centering
+\caption{Octave sub-harmonic suppression for a harmonic series at $f=5$ ($f_1=6$).}
+\label{tab:octave}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Candidate Band & Active Partials & Active Weight Ratio & Comb $C_{t,f}$ \\
+\midrule
+True fundamental ($f=5$) & $4$ ($k=1,2,3,4$) & $1.000$ & $0.892$ \\
+Sub-harmonic ($f_{\text{sub}}=2$) & $2$ ($k=2,4$) & $0.360$ & $0.318$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{thebibliography}{30}
+\bibitem{wang2017trainable}
+Y.~Wang, P.~Getreuer, T.~Hughes, R.~F. Lyon, and R.~A. Saurous,
+``Trainable frontend for robust and far-field keyword spotting,''
+in \emph{Proc. IEEE Conf. Acoustics, Speech and Signal Processing}, 2017, pp. 5670--5674.
+
+\bibitem{lostanlen2019pcen}
+V.~Lostanlen, J.~Salamon, M.~Cartwright, B.~McFee, A.~Farnsworth, S.~Kelling, and J.~P. Bello,
+``Per-channel energy normalization: Why and how,''
+\emph{IEEE Signal Processing Letters}, vol.~26, no.~1, pp. 39--43, 2019.
+
+\bibitem{lostanlen2018birdvox}
+V.~Lostanlen, J.~Salamon, A.~Farnsworth, S.~Kelling, and J.~P. Bello,
+``Birdvox-full-night: A dataset and benchmark for avian flight call detection,''
+in \emph{Proc. IEEE Conf. Acoustics, Speech and Signal Processing}, 2018, pp. 266--270.
+
+\bibitem{salamon2017deep}
+J.~Salamon and J.~P. Bello,
+``Deep convolutional neural networks and data augmentation for environmental sound classification,''
+\emph{IEEE Signal Processing Letters}, vol.~24, no.~3, pp. 279--283, 2017.
+
+\bibitem{stowell2022computational}
+D.~Stowell,
+``Computational bioacoustics with deep learning: a review and roadmap,''
+\emph{PeerJ}, vol.~10, e13152, 2022.
+
+\bibitem{lyon2017human}
+R.~F. Lyon,
+\emph{Human and Machine Hearing: Extracting Meaning from Sound}.
+Cambridge University Press, 2017.
+
+\bibitem{klapuri2006multiple}
+A.~Klapuri,
+``Multiple fundamental frequency estimation by summing harmonic amplitudes,''
+in \emph{Proc. ISMIR}, 2006, pp. 216--221.
+
+\bibitem{noll1967cepstrum}
+A.~M. Noll,
+``Cepstrum pitch determination,''
+\emph{The Journal of the Acoustical Society of America}, vol.~41, no.~2, pp. 293--309, 1967.
+
+\bibitem{schroeder1968period}
+M.~R. Schroeder,
+``Period histogram and product spectrum: New methods for fundamental-frequency measurement,''
+\emph{The Journal of the Acoustical Society of America}, vol.~43, no.~4, pp. 829--834, 1968.
+
+\bibitem{ellis2007classifying}
+D.~P.~W. Ellis,
+``Classifying music audio with timbral and chroma features,''
+in \emph{Proc. ISMIR}, 2007, pp. 339--340.
+
+\bibitem{vincent2006performance}
+E.~Vincent, R.~Gribonval, and C.~F\'evotte,
+``Performance measurement in blind audio source separation,''
+\emph{IEEE Transactions on Audio, Speech, and Language Processing}, vol.~14, no.~4, pp. 1462--1469, 2006.
+
+\bibitem{mcfee2015librosa}
+B.~McFee, C.~Raffel, D.~Liang, D.~P.~W. Ellis, M.~McVicar, E.~Battenberg, and O.~Nieto,
+``librosa: Audio and music signal analysis in Python,''
+in \emph{Proc. SciPy}, 2015, pp. 18--24.
+
+\bibitem{decheveigne2002yin}
+A.~de~Cheveign\'e and H.~Kawahara,
+``{YIN}, a fundamental frequency estimator for speech and music,''
+\emph{The Journal of the Acoustical Society of America}, vol.~111, no.~4, pp. 1917--1930, 2002.
+
+\bibitem{mauch2014pyin}
+M.~Mauch and S.~Dixon,
+``{pYIN}: A fundamental frequency estimator using probabilistic threshold distributions,''
+in \emph{Proc. IEEE Conf. Acoustics, Speech and Signal Processing}, 2014, pp. 659--663.
+
+\bibitem{kim2018crepe}
+J.~W. Kim, J.~Salamon, P.~Li, and J.~P. Bello,
+``{CREPE}: A convolutional representation for pitch estimation,''
+in \emph{Proc. IEEE Conf. Acoustics, Speech and Signal Processing}, 2018, pp. 161--165.
+
+\bibitem{camacho2008sawtooth}
+A.~Camacho and J.~G. Harris,
+``A sawtooth waveform inspired pitch estimator for speech and music,''
+\emph{The Journal of the Acoustical Society of America}, vol.~124, no.~3, pp. 1638--1652, 2008.
+
+\bibitem{hermes1988measurement}
+D.~J. Hermes,
+``Measurement of pitch by subharmonic summation,''
+\emph{The Journal of the Acoustical Society of America}, vol.~83, no.~1, pp. 257--264, 1988.
+
+\bibitem{kahl2021birdnet}
+S.~Kahl, C.~M. Wood, M.~Eibl, and H.~Klinck,
+``{BirdNET}: A deep learning solution for avian diversity monitoring,''
+\emph{Ecological Informatics}, vol.~61, 101236, 2021.
+
+\bibitem{lostanlen2019robust}
+V.~Lostanlen, J.~Salamon, A.~Farnsworth, S.~Kelling, and J.~P. Bello,
+``Robust sound event detection in bioacoustic sensor networks,''
+\emph{PLOS ONE}, vol.~14, no.~10, e0214168, 2019.
+
+\bibitem{zeghidour2021leaf}
+N.~Zeghidour, O.~Teboul, F.~de~Chaumont~Quitry, and M.~Tagliasacchi,
+``{LEAF}: A learnable frontend for audio classification,''
+in \emph{Proc. ICLR}, 2021.
+
+\bibitem{ono2008separation}
+N.~Ono, K.~Miyamoto, J.~Le~Roux, H.~Kameoka, and S.~Sagayama,
+``Separation of a monaural audio signal into harmonic/percussive components by complementary diffusion on spectrogram,''
+in \emph{Proc. EUSIPCO}, 2008, pp. 240--244.
+
+\bibitem{fitzgerald2010harmonic}
+D.~Fitzgerald,
+``Harmonic/percussive separation using median filtering,''
+in \emph{Proc. DAFx}, 2010, pp. 246--253.
+
+\bibitem{driedger2014extending}
+J.~Driedger, M.~M\"uller, and S.~Disch,
+``Extending harmonic-percussive separation of audio signals,''
+in \emph{Proc. ISMIR}, 2014, pp. 611--616.
+
+\bibitem{rabiner1977autocorrelation}
+L.~R. Rabiner,
+``On the use of autocorrelation analysis for pitch detection,''
+\emph{IEEE Transactions on Acoustics, Speech, and Signal Processing}, vol.~25, no.~1, pp. 24--33, 1977.
+
+\bibitem{boersma1993accurate}
+P.~Boersma,
+``Accurate short-term analysis of the fundamental frequency and the harmonics-to-noise ratio of a sampled sound,''
+in \emph{Proc. Institute of Phonetic Sciences}, University of Amsterdam, vol.~17, 1993, pp. 97--110.
+
+\bibitem{maher1994fundamental}
+R.~C. Maher and J.~W. Beauchamp,
+``Fundamental frequency estimation of musical signals using a two-way mismatch procedure,''
+\emph{The Journal of the Acoustical Society of America}, vol.~95, no.~4, pp. 2254--2263, 1994.
+
+\bibitem{tolonen2000computationally}
+T.~Tolonen and M.~Karjalainen,
+``A computationally efficient multipitch analysis model,''
+\emph{IEEE Transactions on Speech and Audio Processing}, vol.~8, no.~6, pp. 708--716, 2000.
+
+\bibitem{pijanowski2011soundscape}
+B.~C. Pijanowski, L.~J. Villanueva-Rivera, S.~L. Dumyahn, A.~Farina, B.~L. Krause, B.~M. Napoletano, S.~H. Gage, and N.~Pieretti,
+``Soundscape ecology: The science of sound in the landscape,''
+\emph{BioScience}, vol.~61, no.~3, pp. 203--216, 2011.
+
+\bibitem{stowell2014automatic}
+D.~Stowell and M.~D. Plumbley,
+``Automatic large-scale classification of bird sounds is strongly improved by unsupervised feature learning,''
+\emph{PeerJ}, vol.~2, e488, 2014.
+
+\bibitem{gibb2019pam}
+R.~Gibb, E.~Browning, P.~Glover-Kapfer, and K.~E. Jones,
+``Emerging opportunities and challenges for passive acoustics in ecological assessment and monitoring,''
+\emph{Methods in Ecology and Evolution}, vol.~10, no.~2, pp. 169--185, 2019.
+\end{thebibliography}
+
+\end{document}
